@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useOutletContext, useSearchParams } from 'react-router-dom'
 import { getRepositories, startAnalysis } from '../services/api'
+import { useAuth } from '../context/AuthContext'
 import { readSettings } from '../services/settings'
 import { Heading, Load, Panel, useAsync } from '../components/ui'
 
@@ -11,6 +12,7 @@ export default function NewAnalysis() {
   const [params] = useSearchParams()
   const { repo } = useOutletContext()
   const go = useNavigate()
+  const { checkSession } = useAuth()
   const [repoId, setRepoId] = useState(params.get('repo') || (repo === 'all' ? '' : repo))
   const [edited, setBase] = useState(null)
   // until the user types, the base follows the selected repository's default branch
@@ -30,6 +32,8 @@ export default function NewAnalysis() {
 
   const start = async (e) => {
     e.preventDefault()
+    // if the session is gone, this signs out and the route guard sends the user to login
+    if (!checkSession()) return
     setError(''); setStage(0)
     try { setResult(await startAnalysis({ repoId, base: base.trim(), target: target.trim() })) }
     catch (err) { setError(err.message); setStage(-1) }

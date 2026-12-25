@@ -3,8 +3,6 @@ import { getHealth } from '../services/api'
 import { Heading, Load, Panel, useAsync } from '../components/ui'
 import { KEY, readSettings as read } from '../services/settings'
 
-const defaults = { explain: true, gitUser: '', defaultBranch: 'main' }
-
 export default function Settings() {
   const health = useAsync(getHealth)
   const [s, setS] = useState(read)

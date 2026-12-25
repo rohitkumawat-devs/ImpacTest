@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAsync(fn, deps = []) {
-  const [state, set] = useState({ loading: true })
-  const run = useCallback(() => {
+  const [tick, setTick] = useState(0)
+  const fnRef = useRef(fn)
+  const runKey = `${deps.map((d) => String(d)).join('\0')}\0${tick}`
+  const [state, set] = useState({ key: null })
+  useEffect(() => { fnRef.current = fn })
+  useEffect(() => {
     let live = true
-    set({ loading: true })
-    fn().then((data) => live && set({ data })).catch((error) => live && set({ error }))
+    fnRef.current()
+      .then((data) => live && set({ key: runKey, data }))
+      .catch((error) => live && set({ key: runKey, error }))
     return () => { live = false }
-  }, deps) // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(run, [run])
-  return { ...state, reload: run }
+  }, [runKey])
+  const reload = useCallback(() => setTick((t) => t + 1), [])
+  return state.key === runKey ? { ...state, reload } : { loading: true, reload }
 }
 
 export function Load({ state, children }) {
@@ -70,4 +76,5 @@ export const Table = ({ head, children }) => (
   </table></div>
 )
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const when = (iso) => (iso ? new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'Never')

@@ -22,7 +22,9 @@ const rnd = (a, b) => a + Math.random() * (b - a)
 export default function Vortex({ bands, active, centerX = 0.644 }) {
   const ref = useRef(null)
   const activeRef = useRef(active)
-  activeRef.current = active
+  useEffect(() => {
+    activeRef.current = active
+  }, [active])
 
   useEffect(() => {
     const canvas = ref.current

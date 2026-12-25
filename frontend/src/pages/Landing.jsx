@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Vortex from '../components/Vortex'
+import Logo from '../components/Logo'
 
 const BANDS = [0.466, 0.575, 0.673, 0.772]
 const fmt = (n) => n.toLocaleString('en-US')
@@ -37,7 +38,7 @@ export default function Landing() {
         <Vortex bands={BANDS} active={hover} />
       </div>
 
-      <Link to="/dashboard" className="absolute left-8 top-7 z-10 text-sm font-semibold tracking-tight">ImpacTest</Link>
+      <Link to="/dashboard" className="absolute left-8 top-7 z-10 text-lg font-semibold tracking-tight"><Logo /></Link>
 
       <header className="relative z-10 px-8 pt-24 md:absolute md:left-0 md:top-[100px] md:pt-0">
         <h1 className="text-[34px] font-semibold leading-[1.04] tracking-[-0.02em] [text-shadow:0_2px_24px_#0a0a0a] sm:text-5xl sm:leading-[50px]">
