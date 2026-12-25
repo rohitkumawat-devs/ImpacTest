@@ -1,1 +1,26 @@
 @import "tailwindcss";
+@theme {
+  --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --color-ink: #0a0a0a;
+  --color-panel: #101011;
+  --color-line: #222224;
+  --color-mute: #99999e;
+  --color-hot: #ff5248;
+  --color-ok: #4ccb8a;
+  --color-warn: #e5a94f;
+}
+body { background: var(--color-ink); color: #f4f4f5; -webkit-font-smoothing: antialiased; }
+button, a, select { cursor: pointer; }
+:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.card { background: var(--color-panel); border: 1px solid var(--color-line); border-radius: 10px; }
+.btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:38px; padding:0 18px; border-radius:999px; background:#fff; color:#0a0a0a; font-size:13px; font-weight:600; transition: background .2s; white-space:nowrap; }
+.btn:hover { background:#dcdcde; }
+.btn:disabled { opacity:.45; cursor:not-allowed; }
+.btn-ghost { background:transparent; color:#f4f4f5; border:1px solid var(--color-line); }
+.btn-ghost:hover { background:#18181a; }
+.input { height:38px; background:#0d0d0e; border:1px solid var(--color-line); border-radius:8px; padding:0 12px; font-size:13px; width:100%; }
+th { text-align:left; font-weight:500; color:var(--color-mute); font-size:12px; padding:10px 12px; border-bottom:1px solid var(--color-line); white-space:nowrap; }
+td { padding:12px 12px; border-bottom:1px solid var(--color-line); font-size:13px; white-space:nowrap; }
+tr:last-child td { border-bottom:0; }
+.react-flow__attribution { background: transparent !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
