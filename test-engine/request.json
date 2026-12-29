@@ -1,0 +1,7 @@
+﻿{
+  "repoPath": "C:/Users/Rohit Kumawat/Git manage/ImpacTest",
+  "baseRef": "main",
+  "targetRef": "main",
+  "executeTests": false,
+  "timeoutSeconds": 300
+}

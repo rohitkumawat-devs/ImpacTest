@@ -1,0 +1,17 @@
+{
+  "status" : "SUCCESS",
+  "errorMessage" : null,
+  "warnings" : [ ],
+  "changedFiles" : [ ],
+  "impactedClasses" : { },
+  "selectedTests" : [ ],
+  "executionResults" : [ ],
+  "summary" : {
+    "totalTestClassesInRepo" : 8,
+    "selectedTestCount" : 0,
+    "skippedTestCount" : 8,
+    "passedTests" : 0,
+    "failedTests" : 0,
+    "totalExecutionTimeMs" : 0
+  }
+}

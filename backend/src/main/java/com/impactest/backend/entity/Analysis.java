@@ -39,6 +39,27 @@ public class Analysis {
 
     private LocalDateTime completedAt;
 
+    @Column(name = "error_message", columnDefinition = "TEXT")
+    private String errorMessage;
+
+    @Column(name = "total_test_classes")
+    private Integer totalTestClasses;
+
+    @Column(name = "selected_test_count")
+    private Integer selectedTestCount;
+
+    @Column(name = "skipped_test_count")
+    private Integer skippedTestCount;
+
+    @Column(name = "passed_tests")
+    private Integer passedTests;
+
+    @Column(name = "failed_tests")
+    private Integer failedTests;
+
+    @Column(name = "execution_time_ms")
+    private Long executionTimeMs;
+
     @PrePersist
     protected void onCreate() {
         createdAt = LocalDateTime.now();
