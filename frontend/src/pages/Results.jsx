@@ -1,15 +1,115 @@
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { getAnalysis } from '../services/api'
+import { explainAnalysis, getAnalysis } from '../services/api'
 import { readSettings } from '../services/settings'
 import Graph from '../components/Graph'
 import { Empty, Heading, Load, Panel, Stats, Status, Table, useAsync, when } from '../components/ui'
 
 const show = (value) => (value == null ? '—' : value)
 
+function LiveAiExplanationPanel({ aiState, onExplain }) {
+  const { status, data, error } = aiState
+
+  return (
+    <Panel
+      title="AI explanation"
+      className="xl:col-span-3"
+      action={<span className="text-xs text-mute">Explains, never selects</span>}
+    >
+      <div className="space-y-4 p-4 text-sm leading-6">
+        {status === 'idle' && (
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <p className="max-w-2xl text-xs text-mute">
+              Generate an on-demand explanation from the stored analysis metadata using Google Gemini.
+              Test selection and execution remain strictly deterministic.
+            </p>
+            <button type="button" className="btn" onClick={onExplain}>
+              Explain with AI
+            </button>
+          </div>
+        )}
+
+        {status === 'loading' && (
+          <div className="flex items-center gap-3 py-2 text-xs text-mute" role="status" aria-live="polite">
+            <span className="auth-spinner text-white" aria-hidden="true" />
+            <span>Generating explanation with Gemini… this may take up to 30 seconds.</span>
+          </div>
+        )}
+
+        {status === 'error' && (
+          <div className="space-y-3" role="alert">
+            <p className="text-sm text-hot">{error || 'Unable to generate AI explanation.'}</p>
+            <button type="button" className="btn btn-ghost" onClick={onExplain}>
+              Try again
+            </button>
+          </div>
+        )}
+
+        {status === 'success' && data && (
+          <>
+            <div className="grid gap-4 md:grid-cols-2">
+              {[
+                ['Why these tests', data.why],
+                ['What changed', data.changed],
+                ['Potential impact', data.impact],
+                ['Failure explanation', data.failure || 'None reported.'],
+              ].map(([label, value]) => (
+                <div key={label} className="rounded-lg border border-line bg-ink p-3.5">
+                  <h3 className={`text-xs font-medium ${label.startsWith('Failure') ? 'text-hot' : 'text-mute'}`}>
+                    {label}
+                  </h3>
+                  <p className="mt-1.5 whitespace-pre-line text-sm text-white/90">{value}</p>
+                </div>
+              ))}
+            </div>
+            {(data.model || data.generatedAt || data.disclaimer) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 text-xs text-mute">
+                <span>{data.disclaimer}</span>
+                <span className="font-mono">
+                  {[data.model, data.generatedAt ? when(data.generatedAt) : null].filter(Boolean).join(' · ')}
+                </span>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </Panel>
+  )
+}
+
 export default function Results() {
   const { id } = useParams()
   const state = useAsync(() => getAnalysis(id), [id])
   const showAi = readSettings().explain
+  const [aiState, setAiState] = useState({ id: null, status: 'idle', data: null, error: null })
+  const activeRequestRef = useRef(0)
+
+  useEffect(() => () => {
+    activeRequestRef.current += 1
+  }, [id])
+
+  const currentAi =
+    aiState.id === id ? aiState : { id, status: 'idle', data: null, error: null }
+
+  const handleExplain = async (targetId) => {
+    if (currentAi.status === 'loading') return
+    const requestId = activeRequestRef.current + 1
+    activeRequestRef.current = requestId
+    setAiState({ id, status: 'loading', data: null, error: null })
+    try {
+      const result = await explainAnalysis(targetId)
+      if (activeRequestRef.current !== requestId) return
+      setAiState({ id, status: 'success', data: result, error: null })
+    } catch (err) {
+      if (activeRequestRef.current !== requestId) return
+      setAiState({
+        id,
+        status: 'error',
+        data: null,
+        error: err?.message || 'Unable to generate AI explanation.',
+      })
+    }
+  }
 
   return (
     <Load state={state}>{(r) => {
@@ -44,15 +144,23 @@ export default function Results() {
           )}
 
           {isFailed && (
-            <Panel title="Failure details" className="mb-4">
-              <div className="space-y-4 p-5">
-                <p className="text-sm text-hot" role="alert">{r.errorMessage || 'Analysis failed without an error message.'}</p>
-                <div className="flex flex-wrap gap-2">
-                  <Link to="/new-analysis" className="btn">New Analysis</Link>
-                  <Link to="/history" className="btn btn-ghost">Back to history</Link>
+            <div className="space-y-4">
+              <Panel title="Failure details">
+                <div className="space-y-4 p-5">
+                  <p className="text-sm text-hot" role="alert">{r.errorMessage || 'Analysis failed without an error message.'}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Link to="/new-analysis" className="btn">New Analysis</Link>
+                    <Link to="/history" className="btn btn-ghost">Back to history</Link>
+                  </div>
                 </div>
-              </div>
-            </Panel>
+              </Panel>
+              {showAi && (
+                <LiveAiExplanationPanel
+                  aiState={currentAi}
+                  onExplain={() => handleExplain(r.id || id)}
+                />
+              )}
+            </div>
           )}
 
           {!isPendingOrRunning && !isFailed && (
@@ -67,11 +175,11 @@ export default function Results() {
               ]} />
 
               <div className="grid gap-4 xl:grid-cols-3">
-                <Panel title="Dependency graph" className={showAi && r.ai ? 'xl:col-span-2' : 'xl:col-span-3'}>
+                <Panel title="Dependency graph" className={!r.isLive && showAi && r.ai ? 'xl:col-span-2' : 'xl:col-span-3'}>
                   <Graph report={r} />
                 </Panel>
 
-                {showAi && r.ai && (
+                {!r.isLive && showAi && r.ai && (
                   <Panel title="AI explanation" action={<span className="text-xs text-mute">Explains, never selects</span>}>
                     <div className="space-y-4 p-4 text-sm leading-6">
                       {[['Why these tests', r.ai.why], ['What changed', r.ai.changed], ['Potential impact', r.ai.impact], ['Failure explanation', r.ai.failure]].filter(([, v]) => v).map(([k, v]) => (
@@ -79,6 +187,13 @@ export default function Results() {
                       ))}
                     </div>
                   </Panel>
+                )}
+
+                {r.isLive && showAi && (
+                  <LiveAiExplanationPanel
+                    aiState={currentAi}
+                    onExplain={() => handleExplain(r.id || id)}
+                  />
                 )}
 
                 {r.warnings?.length > 0 && (

@@ -33,6 +33,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Generates on-demand, read-only explanations of stored analysis results using
@@ -49,6 +51,12 @@ public class AnalysisExplanationService {
                     + "It explains results and never selects, skips, or executes tests.";
 
     private static final int MAX_FIELD_CHARS = 8_000;
+    private static final int MAX_LOG_DETAIL_CHARS = 240;
+    private static final Pattern GOOGLE_API_KEY_PATTERN = Pattern.compile("AIza[A-Za-z0-9_\\-]{10,}");
+    private static final Pattern QUERY_KEY_PATTERN = Pattern.compile("(?i)(key=)[^&\\s\"']+");
+    private static final Pattern BEARER_PATTERN = Pattern.compile("(?i)(bearer\\s+)\\S+");
+    private static final Pattern HTTP_STATUS_PATTERN =
+            Pattern.compile("(?i)(?:http\\s+status|status\\s*code|status|^)\\s*[:=]?\\s*([45]\\d{2})\\b");
 
     private record ParsedExplanation(String why, String changed, String impact, String failure) {
     }
@@ -70,7 +78,7 @@ public class AnalysisExplanationService {
             ObjectProvider<ChatModel> chatModelProvider,
             ObjectMapper objectMapper,
             @Value("${spring.ai.google.genai.api-key:}") String apiKey,
-            @Value("${spring.ai.google.genai.chat.options.model:}") String configuredModel) {
+            @Value("${spring.ai.google.genai.chat.model:${spring.ai.google.genai.chat.options.model:}}") String configuredModel) {
         this.analysisService = analysisService;
         this.properties = properties;
         this.promptBuilder = promptBuilder;
@@ -153,6 +161,7 @@ public class AnalysisExplanationService {
                 new UserMessage(payload.userPrompt())
         ));
 
+        long startNanos = System.nanoTime();
         Future<String> future = callExecutor.submit(() -> {
             ChatResponse response = chatModel.call(prompt);
             if (response == null || response.getResult() == null || response.getResult().getOutput() == null) {
@@ -162,25 +171,41 @@ public class AnalysisExplanationService {
         });
 
         try {
-            return future.get(properties.getTimeoutSeconds(), TimeUnit.SECONDS);
+            String text = future.get(properties.getTimeoutSeconds(), TimeUnit.SECONDS);
+            long elapsedMs = elapsedMillis(startNanos);
+            log.info("AI explanation succeeded for analysis {} in {} ms (model={}).",
+                    analysisId, elapsedMs, configuredModel.trim());
+            return text;
         } catch (TimeoutException exception) {
             future.cancel(true);
-            log.warn("AI explanation timed out for analysis {} after {}s.",
-                    analysisId, properties.getTimeoutSeconds());
+            long elapsedMs = elapsedMillis(startNanos);
+            log.warn("AI explanation timed out for analysis {} after {}s ({} ms, model={}).",
+                    analysisId, properties.getTimeoutSeconds(), elapsedMs, configuredModel.trim());
             throw new ResponseStatusException(
                     HttpStatus.GATEWAY_TIMEOUT,
                     "AI explanation request timed out.");
         } catch (InterruptedException exception) {
             future.cancel(true);
+            long elapsedMs = elapsedMillis(startNanos);
+            log.warn("AI explanation interrupted for analysis {} after {} ms.",
+                    analysisId, elapsedMs);
             Thread.currentThread().interrupt();
             throw new ResponseStatusException(
                     HttpStatus.SERVICE_UNAVAILABLE,
                     "AI explanation request was interrupted.");
         } catch (ExecutionException exception) {
+            long elapsedMs = elapsedMillis(startNanos);
             Throwable cause = exception.getCause() != null ? exception.getCause() : exception;
-            log.warn("AI explanation provider call failed for analysis {} ({}).",
-                    analysisId, cause.getClass().getSimpleName());
-            if (isQuotaOrRateLimitError(cause)) {
+            Integer httpStatus = extractHttpStatus(cause);
+            String sanitizedDetail = sanitizeLogDetail(cause);
+            log.warn("AI explanation provider call failed for analysis {} after {} ms (model={}, type={}, httpStatus={}, detail={}).",
+                    analysisId,
+                    elapsedMs,
+                    configuredModel.trim(),
+                    cause.getClass().getSimpleName(),
+                    httpStatus != null ? httpStatus : "unknown",
+                    sanitizedDetail);
+            if (isQuotaOrRateLimitError(cause) || Integer.valueOf(429).equals(httpStatus)) {
                 throw new ResponseStatusException(
                         HttpStatus.TOO_MANY_REQUESTS,
                         "Gemini quota or rate limit exceeded. Please try again later.");
@@ -189,6 +214,58 @@ public class AnalysisExplanationService {
                     HttpStatus.SERVICE_UNAVAILABLE,
                     "AI explanation service is temporarily unavailable.");
         }
+    }
+
+    private long elapsedMillis(long startNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    }
+
+    private Integer extractHttpStatus(Throwable throwable) {
+        Throwable cursor = throwable;
+        int depth = 0;
+        while (cursor != null && depth < 6) {
+            // Works with com.google.genai.errors.ApiException (code()) without tight SDK coupling.
+            try {
+                Object code = cursor.getClass().getMethod("code").invoke(cursor);
+                if (code instanceof Number number) {
+                    int status = number.intValue();
+                    if (status >= 100 && status <= 599) {
+                        return status;
+                    }
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Not an exception exposing code().
+            }
+            String message = cursor.getMessage();
+            if (message != null) {
+                Matcher matcher = HTTP_STATUS_PATTERN.matcher(message);
+                if (matcher.find()) {
+                    return Integer.parseInt(matcher.group(1));
+                }
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return null;
+    }
+
+    private String sanitizeLogDetail(Throwable throwable) {
+        String raw = throwable.getMessage();
+        if (isBlank(raw)) {
+            return "no message";
+        }
+        String sanitized = raw;
+        if (!isBlank(apiKey)) {
+            sanitized = sanitized.replace(apiKey, "[REDACTED]");
+        }
+        sanitized = GOOGLE_API_KEY_PATTERN.matcher(sanitized).replaceAll("[REDACTED]");
+        sanitized = QUERY_KEY_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]");
+        sanitized = BEARER_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]");
+        sanitized = sanitized.replace('\r', ' ').replace('\n', ' ').trim();
+        if (sanitized.length() > MAX_LOG_DETAIL_CHARS) {
+            return sanitized.substring(0, MAX_LOG_DETAIL_CHARS) + "... [truncated]";
+        }
+        return sanitized;
     }
 
     private ParsedExplanation parseAndValidateResponse(String rawResponse, Long analysisId) {

@@ -175,6 +175,25 @@ export function getAnalysis(id) {
   return found ? mock(found) : Promise.reject(new Error(`Analysis ${id} was not found.`))
 }
 
+export const AI_EXPLANATION_TIMEOUT_MS = 40000
+
+export function explainAnalysis(id) {
+  const normalizedId = String(id ?? '').trim()
+  if (!normalizedId) {
+    return Promise.reject(new Error('A valid analysis ID is required.'))
+  }
+  if (baseURL) {
+    return data(
+      http.post(`/analyses/${encodeURIComponent(normalizedId)}/explanation`, null, {
+        timeout: AI_EXPLANATION_TIMEOUT_MS,
+      }),
+    )
+  }
+  const found = reports.find((r) => r.id === normalizedId)
+  if (found?.ai) return mock(found.ai)
+  return Promise.reject(new Error('No AI explanation is available for this mock analysis.'))
+}
+
 export function addRepository(url, { name, defaultBranch } = {}) {
   const normalizedUrl = url.trim()
   const resolvedName = (name ?? extractRepoName(normalizedUrl)).trim()
