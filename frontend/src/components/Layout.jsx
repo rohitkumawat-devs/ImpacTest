@@ -10,13 +10,13 @@ export default function Layout() {
   const [repos, setRepos] = useState([])
   const [repo, setRepo] = useState('all')
   const [menu, setMenu] = useState(null)
-  const activeMenu = menu?.path === pathname ? menu.id : null
   const [query, setQuery] = useState('')
   const [failed, setFailed] = useState([])
   const { pathname } = useLocation()
+  const activeMenu = menu?.path === pathname ? menu.id : null
   const go = useNavigate()
   const { user, logout } = useAuth()
-  const initials = user?.name.split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase()
+  const initials = user?.name?.split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase()
 
   useEffect(() => {
     getRepositories().then(setRepos).catch(() => {})
@@ -55,7 +55,7 @@ export default function Layout() {
           <button className="h-8 w-8 rounded-full bg-white text-xs font-semibold text-ink" onClick={() => toggle('user')} aria-label="User profile">{initials}</button>
           {activeMenu === 'bell' && (
             <div className="card absolute right-0 top-11 w-64 p-2 text-sm">
-              {failed.length ? failed.map((f) => <Link key={f.id} to={`/analyses/${f.id}`} className="block rounded-md p-2 hover:bg-white/8">{f.id} has failing tests<br /><span className="text-xs text-mute">{f.repo}</span></Link>) : <p className="p-2 text-mute">No new alerts.</p>}
+              {failed.length ? failed.map((f) => <Link key={f.id} to={`/analyses/${f.id}`} className="block rounded-md p-2 hover:bg-white/8">{f.id} {f.backendStatus === 'FAILED' ? 'failed' : 'has failing tests'}<br /><span className="text-xs text-mute">{f.repo}</span></Link>) : <p className="p-2 text-mute">No new alerts.</p>}
             </div>
           )}
           {activeMenu === 'user' && (

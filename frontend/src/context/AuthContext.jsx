@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import * as auth from '../services/auth'
 
 const AuthContext = createContext(null)
@@ -8,6 +8,11 @@ export function AuthProvider({ children }) {
   const [signedOut, setSignedOut] = useState(false)
 
   const clearSignedOut = useCallback(() => setSignedOut(false), [])
+
+  useEffect(() => auth.onUnauthorized(() => {
+    setSignedOut(false)
+    setUser((prev) => (prev ? null : prev))
+  }), [])
 
   const value = {
     user,

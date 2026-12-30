@@ -11,7 +11,8 @@ public record AnalysisResponse(
     Map<String, Integer> impactedClasses,
     List<SelectedTest> selectedTests,
     List<TestExecutionResult> executionResults,
-    Summary summary
+    Summary summary,
+    List<DependencyEdge> dependencyEdges
 ) {
     public record Summary(
         int totalTestClassesInRepo,

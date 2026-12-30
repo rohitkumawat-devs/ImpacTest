@@ -3,6 +3,7 @@ package com.impactest.backend.service;
 import com.impactest.backend.engine.EngineAnalysisRequest;
 import com.impactest.backend.engine.EngineAnalysisResponse;
 import com.impactest.backend.engine.EngineAnalysisResponse.ChangedFile.ChangeType;
+import com.impactest.backend.engine.EngineAnalysisResponse.DependencyEdge.RelationshipType;
 import com.impactest.backend.engine.EngineAnalysisResponse.SelectedTest.Priority;
 import com.impactest.backend.engine.EngineAnalysisResponse.TestExecutionResult.Status;
 import com.impactest.backend.engine.EngineExecutionException;
@@ -113,12 +114,32 @@ class EngineExecutionServiceTest {
         assertEquals(1, response.summary().passedTests());
         assertEquals(0, response.summary().failedTests());
         assertEquals(42L, response.summary().totalExecutionTimeMs());
+        assertNull(response.dependencyEdges(), "Legacy engine output without dependencyEdges should deserialize as null.");
 
         String capturedRequestJson = Files.readString(caseTempDir.resolve("captured-request.json"));
         EngineAnalysisRequest serialized = OBJECT_MAPPER.readValue(
                 capturedRequestJson, EngineAnalysisRequest.class);
         assertEquals(request, serialized);
 
+        assertTempFilesCleanedUp(caseTempDir);
+    }
+
+    @Test
+    void shouldDeserializeDependencyEdgesWithAllRelationshipCategories() throws Exception {
+        EngineExecutionService service = new EngineExecutionService(
+                OBJECT_MAPPER, fakeEngineJar.toString(), 5);
+
+        EngineAnalysisResponse response = service.executeAnalysis(new EngineAnalysisRequest(
+                caseTempDir.toString(), "SUCCESS_WITH_EDGES", "main", false, 60));
+
+        assertNotNull(response.dependencyEdges());
+        assertEquals(4, response.dependencyEdges().size());
+        assertEquals("com.example.AppTest", response.dependencyEdges().get(0).source());
+        assertEquals("com.example.App", response.dependencyEdges().get(0).target());
+        assertEquals(RelationshipType.REFERENCE, response.dependencyEdges().get(0).relationshipType());
+        assertEquals(RelationshipType.IMPORT, response.dependencyEdges().get(1).relationshipType());
+        assertEquals(RelationshipType.SUBTYPE_PROPAGATION, response.dependencyEdges().get(2).relationshipType());
+        assertEquals(RelationshipType.REMOVED_OR_RENAMED, response.dependencyEdges().get(3).relationshipType());
         assertTempFilesCleanedUp(caseTempDir);
     }
 
@@ -447,6 +468,18 @@ class EngineExecutionServiceTest {
                                 + "\\"executionResults\\":[{\\"testClass\\":\\"com.example.AppTest\\",\\"status\\":\\"PASSED\\",\\"testsRun\\":1,\\"failures\\":0,\\"errors\\":0,\\"skipped\\":0,\\"executionTimeMs\\":42,\\"errorMessage\\":null}],"
                                 + "\\"summary\\":{\\"totalTestClassesInRepo\\":5,\\"selectedTestCount\\":1,\\"skippedTestCount\\":4,\\"passedTests\\":1,\\"failedTests\\":0,\\"totalExecutionTimeMs\\":42},"
                                 + "\\"futureExtraField\\":\\"ignored\\"}",
+                                StandardCharsets.UTF_8);
+                            case "SUCCESS_WITH_EDGES" -> Files.writeString(outputPath,
+                                "{\\"status\\":\\"SUCCESS\\",\\"errorMessage\\":null,\\"warnings\\":[],\\"changedFiles\\":[],"
+                                + "\\"impactedClasses\\":{\\"com.example.App\\":0,\\"com.example.AppTest\\":1},"
+                                + "\\"selectedTests\\":[],\\"executionResults\\":[],"
+                                + "\\"summary\\":{\\"totalTestClassesInRepo\\":1,\\"selectedTestCount\\":0,\\"skippedTestCount\\":1,\\"passedTests\\":0,\\"failedTests\\":0,\\"totalExecutionTimeMs\\":0},"
+                                + "\\"dependencyEdges\\":["
+                                + "{\\"source\\":\\"com.example.AppTest\\",\\"target\\":\\"com.example.App\\",\\"relationshipType\\":\\"REFERENCE\\"},"
+                                + "{\\"source\\":\\"com.example.A\\",\\"target\\":\\"com.example.B\\",\\"relationshipType\\":\\"IMPORT\\"},"
+                                + "{\\"source\\":\\"com.example.Base\\",\\"target\\":\\"com.example.Sub\\",\\"relationshipType\\":\\"SUBTYPE_PROPAGATION\\"},"
+                                + "{\\"source\\":\\"com.example.Client\\",\\"target\\":\\"com.example.Old\\",\\"relationshipType\\":\\"REMOVED_OR_RENAMED\\"}"
+                                + "]}",
                                 StandardCharsets.UTF_8);
                             case "ENGINE_ERROR" -> Files.writeString(outputPath,
                                 "{\\"status\\":\\"ERROR\\",\\"errorMessage\\":\\"Simulated git failure\\","

@@ -112,7 +112,7 @@ export default function AuthForm({ mode }) {
           {isSignup ? 'Already have an account?' : 'New to ImpacTest?'}{' '}
           <Link to={isSignup ? '/login' : '/signup'} state={state} className="font-semibold text-white">{isSignup ? 'Log in' : 'Sign up'}</Link>
         </p>
-        <p className="border-t border-line pt-3 text-xs text-mute">Demo sign-in only. Accounts are stored in this browser tab and are not secure. Do not use a real password.</p>
+        <p className="border-t border-line pt-3 text-xs text-mute">Your session is stored in this browser tab until you log out or it expires.</p>
       </form>
     </main>
   )

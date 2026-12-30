@@ -1,5 +1,7 @@
 package com.impactest.engine.dependency;
 
+import com.impactest.engine.model.DependencyEdge;
+import com.impactest.engine.model.DependencyEdge.RelationshipType;
 import com.impactest.engine.model.JavaClassInfo;
 import org.jgrapht.Graph;
 import org.jgrapht.graph.DefaultDirectedGraph;
@@ -9,62 +11,93 @@ import java.util.*;
 
 public class DependencyGraphBuilder {
 
-    public Graph<String, DefaultEdge> buildGraph(List<JavaClassInfo> classes) {
-        Graph<String, DefaultEdge> graph = new DefaultDirectedGraph<>(DefaultEdge.class);
+    public record EdgeKey(String source, String target) {
+    }
 
-        Set<String> allFullNames = new HashSet<>();
-        Map<String, List<String>> simpleNameToFullNames = new HashMap<>();
+    public record GraphBuildResult(
+            Graph<String, DefaultEdge> graph,
+            Map<EdgeKey, RelationshipType> edgeTypes
+    ) {
+    }
+
+    public record SubgraphEdgesResult(
+            List<DependencyEdge> edges,
+            boolean truncated,
+            int totalMatchingEdges
+    ) {
+    }
+
+    public Graph<String, DefaultEdge> buildGraph(List<JavaClassInfo> classes) {
+        return buildGraphWithMetadata(classes).graph();
+    }
+
+    public GraphBuildResult buildGraphWithMetadata(List<JavaClassInfo> classes) {
+        Graph<String, DefaultEdge> graph = new DefaultDirectedGraph<>(DefaultEdge.class);
+        Map<EdgeKey, RelationshipType> edgeTypes = new LinkedHashMap<>();
+
+        Map<String, Map<String, String>> moduleFullNameToKey = new HashMap<>();
+        Map<String, Map<String, List<String>>> moduleSimpleNameToKeys = new HashMap<>();
 
         for (JavaClassInfo cls : classes) {
-            graph.addVertex(cls.fullName());
-            allFullNames.add(cls.fullName());
-            simpleNameToFullNames
+            String module = cls.moduleRoot();
+            String key = cls.identityKey();
+            graph.addVertex(key);
+
+            moduleFullNameToKey
+                    .computeIfAbsent(module, k -> new HashMap<>())
+                    .put(cls.fullName(), key);
+
+            moduleSimpleNameToKeys
+                    .computeIfAbsent(module, k -> new HashMap<>())
                     .computeIfAbsent(cls.simpleName(), k -> new ArrayList<>())
-                    .add(cls.fullName());
+                    .add(key);
         }
 
         for (JavaClassInfo cls : classes) {
-            String source = cls.fullName();
+            String module = cls.moduleRoot();
+            String sourceKey = cls.identityKey();
+            Map<String, String> localFullNames = moduleFullNameToKey.getOrDefault(module, Map.of());
+            Map<String, List<String>> localSimpleNames = moduleSimpleNameToKeys.getOrDefault(module, Map.of());
 
-            // 1. Direct explicit imports
+            // 1. Direct explicit imports resolved strictly within this module boundary
             for (String imp : cls.imports()) {
-                if (!imp.endsWith(".*") && allFullNames.contains(imp) && !imp.equals(source)) {
-                    graph.addEdge(source, imp);
-                }
-            }
-
-            // 2. Referenced types (exact FQN, explicit import, same package, wildcard import, nested class)
-            for (String ref : cls.referencedTypes()) {
-                Set<String> resolvedTargets = resolveReference(
-                        ref,
-                        source,
-                        cls.imports(),
-                        allFullNames,
-                        simpleNameToFullNames
-                );
-                for (String target : resolvedTargets) {
-                    if (!target.equals(source)) {
-                        graph.addEdge(source, target);
+                if (!imp.endsWith(".*")) {
+                    String targetKey = localFullNames.get(imp);
+                    if (targetKey != null && !targetKey.equals(sourceKey)) {
+                        addTypedEdge(graph, edgeTypes, sourceKey, targetKey, RelationshipType.IMPORT);
                     }
                 }
             }
 
-            // 3. AST-based Interface / Superclass <-> Implementation propagation
-            // If StripePaymentService implements PaymentService (or extends BaseService),
-            // add PaymentService -> StripePaymentService so editing any implementation
-            // propagates to callers injecting the interface/superclass.
+            // 2. Referenced types resolved strictly within this module boundary
+            for (String ref : cls.referencedTypes()) {
+                Set<String> resolvedTargets = resolveReference(
+                        ref,
+                        cls.fullName(),
+                        cls.imports(),
+                        localFullNames,
+                        localSimpleNames
+                );
+                for (String targetKey : resolvedTargets) {
+                    if (!targetKey.equals(sourceKey)) {
+                        addTypedEdge(graph, edgeTypes, sourceKey, targetKey, RelationshipType.REFERENCE);
+                    }
+                }
+            }
+
+            // 3. AST-based Interface / Superclass <-> Implementation propagation within this module
             for (String superRef : cls.superTypes()) {
                 Set<String> resolvedSupers = resolveReference(
                         superRef,
-                        source,
+                        cls.fullName(),
                         cls.imports(),
-                        allFullNames,
-                        simpleNameToFullNames
+                        localFullNames,
+                        localSimpleNames
                 );
-                for (String superTarget : resolvedSupers) {
-                    if (!superTarget.equals(source)) {
-                        graph.addEdge(source, superTarget);
-                        graph.addEdge(superTarget, source);
+                for (String superKey : resolvedSupers) {
+                    if (!superKey.equals(sourceKey)) {
+                        addTypedEdge(graph, edgeTypes, sourceKey, superKey, RelationshipType.SUPERTYPE);
+                        addTypedEdge(graph, edgeTypes, superKey, sourceKey, RelationshipType.SUBTYPE_PROPAGATION);
                     }
                 }
             }
@@ -73,17 +106,81 @@ public class DependencyGraphBuilder {
         // 4. Naming-convention fallback for manually constructed JavaClassInfo objects (*Impl)
         List<DefaultEdge> existingEdges = new ArrayList<>(graph.edgeSet());
         for (DefaultEdge edge : existingEdges) {
-            String source = graph.getEdgeSource(edge);
-            String target = graph.getEdgeTarget(edge);
-            String sourceSimple = simpleNameOf(source);
-            String targetSimple = simpleNameOf(target);
+            String sourceKey = graph.getEdgeSource(edge);
+            String targetKey = graph.getEdgeTarget(edge);
+            if (!JavaClassInfo.extractModuleRoot(sourceKey).equals(JavaClassInfo.extractModuleRoot(targetKey))) {
+                continue;
+            }
+            String sourceSimple = simpleNameOf(JavaClassInfo.stripModulePrefix(sourceKey));
+            String targetSimple = simpleNameOf(JavaClassInfo.stripModulePrefix(targetKey));
 
             if (sourceSimple.endsWith("Impl") && sourceSimple.equals(targetSimple + "Impl")) {
-                graph.addEdge(target, source);
+                addTypedEdge(graph, edgeTypes, targetKey, sourceKey, RelationshipType.IMPL_CONVENTION);
             }
         }
 
-        return graph;
+        return new GraphBuildResult(graph, edgeTypes);
+    }
+
+    /**
+     * Adds a directed edge to {@code graph} and records its relationship metadata
+     * using deterministic precedence when the edge already exists.
+     */
+    public void addTypedEdge(
+            Graph<String, DefaultEdge> graph,
+            Map<EdgeKey, RelationshipType> edgeTypes,
+            String sourceKey,
+            String targetKey,
+            RelationshipType relationshipType
+    ) {
+        if (sourceKey == null || targetKey == null || sourceKey.equals(targetKey) || relationshipType == null) {
+            return;
+        }
+        graph.addEdge(sourceKey, targetKey);
+        EdgeKey key = new EdgeKey(sourceKey, targetKey);
+        edgeTypes.merge(key, relationshipType, (existing, candidate) ->
+                candidate.precedence() > existing.precedence() ? candidate : existing);
+    }
+
+    /**
+     * Extracts verified edges whose endpoints both belong to {@code includedNodes},
+     * sorted deterministically by {@code (source, target)} and capped at {@code maxEdges}.
+     */
+    public SubgraphEdgesResult extractSubgraphEdges(
+            Graph<String, DefaultEdge> graph,
+            Map<EdgeKey, RelationshipType> edgeTypes,
+            Set<String> includedNodes,
+            int maxEdges
+    ) {
+        if (graph == null || includedNodes == null || includedNodes.isEmpty() || maxEdges <= 0) {
+            return new SubgraphEdgesResult(List.of(), false, 0);
+        }
+
+        List<DependencyEdge> matching = new ArrayList<>();
+        for (DefaultEdge edge : graph.edgeSet()) {
+            String source = graph.getEdgeSource(edge);
+            String target = graph.getEdgeTarget(edge);
+            if (!includedNodes.contains(source) || !includedNodes.contains(target)) {
+                continue;
+            }
+            RelationshipType type = edgeTypes.get(new EdgeKey(source, target));
+            if (type == null) {
+                continue;
+            }
+            matching.add(new DependencyEdge(source, target, type));
+        }
+
+        matching.sort(Comparator.comparing(DependencyEdge::source)
+                .thenComparing(DependencyEdge::target));
+
+        int totalMatching = matching.size();
+        if (totalMatching > maxEdges) {
+            return new SubgraphEdgesResult(
+                    List.copyOf(matching.subList(0, maxEdges)),
+                    true,
+                    totalMatching);
+        }
+        return new SubgraphEdgesResult(List.copyOf(matching), false, totalMatching);
     }
 
     public Map<String, Integer> findImpactedClasses(
@@ -121,59 +218,61 @@ public class DependencyGraphBuilder {
             String ref,
             String sourceFullName,
             Set<String> imports,
-            Set<String> allFullNames,
-            Map<String, List<String>> simpleNameToFullNames
+            Map<String, String> localFullNames,
+            Map<String, List<String>> localSimpleNames
     ) {
         Set<String> matches = new LinkedHashSet<>();
 
-        // Exact FQN match (including nested classes like com.demo.Outer.Inner)
-        if (allFullNames.contains(ref)) {
-            matches.add(ref);
+        // Exact FQN match within the same module
+        String exactKey = localFullNames.get(ref);
+        if (exactKey != null) {
+            matches.add(exactKey);
             return matches;
         }
 
         // Own nested type match (shadows imports and outer scopes)
-        String ownNestedCandidate = sourceFullName + "." + ref;
-        if (allFullNames.contains(ownNestedCandidate)) {
-            matches.add(ownNestedCandidate);
+        String ownNestedKey = localFullNames.get(sourceFullName + "." + ref);
+        if (ownNestedKey != null) {
+            matches.add(ownNestedKey);
             return matches;
         }
 
-        // Explicit import match (e.g., import com.other.Foo; ref="Foo"|"Foo.Bar",
-        // or import com.other.Outer.Inner; ref="Outer.Inner"|"Inner")
+        // Explicit import match within the same module
         String topSegment = ref.contains(".") ? ref.substring(0, ref.indexOf('.')) : ref;
         String suffix = ref.contains(".") ? ref.substring(ref.indexOf('.')) : "";
         for (String imp : imports) {
             if (!imp.endsWith(".*")) {
-                if (imp.endsWith("." + ref) && allFullNames.contains(imp)) {
-                    matches.add(imp);
-                    return matches;
+                if (imp.endsWith("." + ref)) {
+                    String importedKey = localFullNames.get(imp);
+                    if (importedKey != null) {
+                        matches.add(importedKey);
+                        return matches;
+                    }
                 }
                 if (imp.endsWith("." + topSegment)) {
-                    String candidate = imp + suffix;
-                    if (allFullNames.contains(candidate)) {
-                        matches.add(candidate);
+                    String candidateKey = localFullNames.get(imp + suffix);
+                    if (candidateKey != null) {
+                        matches.add(candidateKey);
                         return matches;
                     }
                 }
             }
         }
 
-        // Enclosing-type and true same-package match (handles nested classes like com.app.Outer.Inner
-        // referencing top-level com.app.Helper without stopping at com.app.Outer)
-        String enclosingMatch = resolveInEnclosingOrPackageScopes(ref, sourceFullName, allFullNames);
-        if (enclosingMatch != null) {
-            matches.add(enclosingMatch);
+        // Enclosing-type and true same-package match within the same module
+        String enclosingKey = resolveInEnclosingOrPackageScopes(ref, sourceFullName, localFullNames);
+        if (enclosingKey != null) {
+            matches.add(enclosingKey);
             return matches;
         }
 
-        // Wildcard import match (e.g., import com.demo.*; or import static com.demo.Outer.*;)
+        // Wildcard import match within the same module
         for (String imp : imports) {
             if (imp.endsWith(".*")) {
                 String wildcardPkg = imp.substring(0, imp.length() - 2);
-                String candidate = wildcardPkg + "." + ref;
-                if (allFullNames.contains(candidate)) {
-                    matches.add(candidate);
+                String candidateKey = localFullNames.get(wildcardPkg + "." + ref);
+                if (candidateKey != null) {
+                    matches.add(candidateKey);
                 }
             }
         }
@@ -181,9 +280,9 @@ public class DependencyGraphBuilder {
             return matches;
         }
 
-        // Fallback: unique simple name match in repo
-        List<String> bySimpleName = simpleNameToFullNames.get(ref);
-        if (bySimpleName != null && bySimpleName.size() == 1) {
+        // Fallback: unique simple name match within the same module
+        List<String> bySimpleName = localSimpleNames.get(ref);
+        if (bySimpleName != null && bySimpleName.stream().distinct().count() == 1) {
             matches.add(bySimpleName.get(0));
         }
 
@@ -193,12 +292,12 @@ public class DependencyGraphBuilder {
     private String resolveInEnclosingOrPackageScopes(
             String ref,
             String sourceFullName,
-            Set<String> allFullNames
+            Map<String, String> localFullNames
     ) {
         String outermostKnownType = sourceFullName;
         String cursor = packageOf(sourceFullName);
         while (!cursor.isEmpty()) {
-            if (allFullNames.contains(cursor)) {
+            if (localFullNames.containsKey(cursor)) {
                 outermostKnownType = cursor;
             }
             cursor = packageOf(cursor);
@@ -208,8 +307,9 @@ public class DependencyGraphBuilder {
         String scope = packageOf(sourceFullName);
         while (true) {
             String candidate = scope.isEmpty() ? ref : scope + "." + ref;
-            if (allFullNames.contains(candidate)) {
-                return candidate;
+            String key = localFullNames.get(candidate);
+            if (key != null) {
+                return key;
             }
             if (scope.equals(truePackage) || scope.isEmpty()) {
                 break;

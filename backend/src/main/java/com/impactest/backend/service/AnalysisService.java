@@ -211,6 +211,7 @@ public class AnalysisService {
                 .impactedClasses(engineResponse != null ? engineResponse.impactedClasses() : null)
                 .selectedTests(engineResponse != null ? engineResponse.selectedTests() : null)
                 .executionResults(engineResponse != null ? engineResponse.executionResults() : null)
+                .dependencyEdges(engineResponse != null ? engineResponse.dependencyEdges() : null)
                 .build();
     }
 

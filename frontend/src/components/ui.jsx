@@ -62,7 +62,23 @@ export const Stats = ({ items }) => (
   </div>
 )
 
-const TONES = { Passed: 'text-ok', Ready: 'text-ok', Failed: 'text-hot', Skipped: 'text-mute', Modified: 'text-warn', 'Needs attention': 'text-warn' }
+const TONES = {
+  Passed: 'text-ok',
+  Completed: 'text-ok',
+  Ready: 'text-ok',
+  Added: 'text-ok',
+  Failed: 'text-hot',
+  Error: 'text-hot',
+  Deleted: 'text-hot',
+  Skipped: 'text-mute',
+  Pending: 'text-mute',
+  Connected: 'text-mute',
+  'Not executed': 'text-mute',
+  Running: 'text-warn',
+  Modified: 'text-warn',
+  Renamed: 'text-warn',
+  'Needs attention': 'text-warn',
+}
 export const Status = ({ value }) => (
   <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${TONES[value] ?? 'text-mute'}`}>
     <span className="h-1.5 w-1.5 rounded-full bg-current" />{value}

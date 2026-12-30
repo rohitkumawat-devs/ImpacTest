@@ -18,8 +18,26 @@ public record EngineAnalysisResponse(
         Map<String, Integer> impactedClasses,
         List<SelectedTest> selectedTests,
         List<TestExecutionResult> executionResults,
-        Summary summary
+        Summary summary,
+        List<DependencyEdge> dependencyEdges
 ) {
+    /**
+     * Backward-compatible convenience constructor for tests or callers that do
+     * not specify dependency edges.
+     */
+    public EngineAnalysisResponse(
+            String status,
+            String errorMessage,
+            List<String> warnings,
+            List<ChangedFile> changedFiles,
+            Map<String, Integer> impactedClasses,
+            List<SelectedTest> selectedTests,
+            List<TestExecutionResult> executionResults,
+            Summary summary
+    ) {
+        this(status, errorMessage, warnings, changedFiles, impactedClasses,
+                selectedTests, executionResults, summary, null);
+    }
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ChangedFile(
             String filePath,
@@ -76,5 +94,21 @@ public record EngineAnalysisResponse(
             int failedTests,
             long totalExecutionTimeMs
     ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record DependencyEdge(
+            String source,
+            String target,
+            RelationshipType relationshipType
+    ) {
+        public enum RelationshipType {
+            IMPORT,
+            REFERENCE,
+            SUPERTYPE,
+            SUBTYPE_PROPAGATION,
+            IMPL_CONVENTION,
+            REMOVED_OR_RENAMED
+        }
     }
 }

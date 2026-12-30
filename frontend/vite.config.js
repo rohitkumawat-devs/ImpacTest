@@ -11,6 +11,12 @@ export default defineConfig(({ mode }) => ({
   ],
   server: {
     port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      },
+    },
   },
   build: mode === 'single' ? { outDir: 'dist-single' } : {},
 }))

@@ -43,6 +43,14 @@ public class JavaSourceAnalyzer {
             "org.junit.Test"
     );
 
+    private static final Set<String> JUNIT_TEST_SIMPLE_NAMES = Set.of(
+            "Test",
+            "ParameterizedTest",
+            "RepeatedTest",
+            "TestFactory",
+            "TestTemplate"
+    );
+
     private static final Set<String> JUNIT5_NESTED_ANNOTATION_FQNS = Set.of(
             "org.junit.jupiter.api.Nested"
     );
@@ -55,32 +63,39 @@ public class JavaSourceAnalyzer {
     }
 
     private record TypeMeta(
+            String identityKey,
+            String moduleRoot,
             String fullName,
             String packageName,
             boolean topLevel,
             boolean concreteClass,
+            boolean compactSource,
             boolean staticMember,
             boolean annotationDeclaration,
             Set<String> imports,
             Set<String> superTypes,
             List<String> typeAnnotationNames,
             List<MethodMeta> methods,
-            List<String> nestedMemberFullNames,
+            List<String> nestedMemberKeys,
             boolean explicitNonRuntimeRetention
     ) {
     }
 
     public record RepositoryAnalysisResult(
             List<JavaClassInfo> classes,
-            List<String> parseErrors
+            List<String> parseErrors,
+            List<String> analysisLimitations
     ) {
+        public RepositoryAnalysisResult(List<JavaClassInfo> classes, List<String> parseErrors) {
+            this(classes, parseErrors, List.of());
+        }
     }
 
     private final ParserConfiguration parserConfig;
 
     public JavaSourceAnalyzer() {
         this.parserConfig = new ParserConfiguration()
-                .setLanguageLevel(LanguageLevel.JAVA_21);
+                .setLanguageLevel(LanguageLevel.JAVA_25);
     }
 
     public List<JavaClassInfo> analyzeRepository(Path repoRoot) throws IOException {
@@ -94,34 +109,51 @@ public class JavaSourceAnalyzer {
         JavaParser javaParser = new JavaParser(parserConfig);
         List<JavaClassInfo> classes = new ArrayList<>();
         List<String> classPackages = new ArrayList<>();
+        List<TypeMeta> classMetas = new ArrayList<>();
         List<String> parseErrors = new ArrayList<>();
+        List<String> analysisLimitations = new ArrayList<>();
         Map<String, PackageAnnotations> packageAnnotations = new HashMap<>();
-        Map<String, TypeMeta> typeMetas = new HashMap<>();
+        Map<String, TypeMeta> typeMetasByKey = new LinkedHashMap<>();
+        Map<String, Set<String>> knownFullNamesByModule = new HashMap<>();
 
         try (Stream<Path> paths = Files.walk(repoRoot)) {
             List<Path> javaFiles = paths
                     .filter(Files::isRegularFile)
                     .filter(p -> p.toString().endsWith(".java"))
                     .filter(p -> !isIgnoredPath(repoRoot.relativize(p)))
+                    .sorted()
                     .toList();
 
             for (Path javaFile : javaFiles) {
-                parseFile(javaParser, repoRoot, javaFile, classes, classPackages, parseErrors, packageAnnotations, typeMetas);
+                parseFile(
+                        javaParser,
+                        repoRoot,
+                        javaFile,
+                        classes,
+                        classPackages,
+                        classMetas,
+                        parseErrors,
+                        analysisLimitations,
+                        packageAnnotations,
+                        typeMetasByKey,
+                        knownFullNamesByModule
+                );
             }
         }
 
-        // Resolve testClass semantically (JUnit 4/5 annotations, JUnit 5 composed meta-annotations,
-        // @Nested inner classes, and inherited test methods) instead of unreliable filename shortcuts.
-        Set<String> knownTypeNames = typeMetas.keySet();
+        // Resolve testClass semantically within each module boundary so subprojects with
+        // identical FQNs never overwrite or pollute each other's metadata or custom annotations.
         for (int i = 0; i < classes.size(); i++) {
             JavaClassInfo cls = classes.get(i);
-            TypeMeta meta = typeMetas.get(cls.fullName());
-            boolean isTestClass = meta != null
+            TypeMeta meta = classMetas.get(i);
+            Set<String> moduleKnownNames = knownFullNamesByModule.getOrDefault(meta.moduleRoot(), Set.of());
+            boolean isTestClass = !meta.compactSource()
                     && meta.topLevel()
                     && meta.concreteClass()
-                    && hasOrInheritsJUnitTestMethod(meta, typeMetas, knownTypeNames, new HashSet<>());
+                    && hasOrInheritsJUnitTestMethod(meta, typeMetasByKey, moduleKnownNames, new HashSet<>());
 
-            PackageAnnotations pkgMeta = packageAnnotations.get(classPackages.get(i));
+            String pkgKey = meta.moduleRoot() + ":" + classPackages.get(i);
+            PackageAnnotations pkgMeta = packageAnnotations.get(pkgKey);
             if (pkgMeta != null || isTestClass != cls.testClass()) {
                 Set<String> mergedImports = cls.imports();
                 Set<String> mergedRefs = cls.referencedTypes();
@@ -143,7 +175,7 @@ public class JavaSourceAnalyzer {
             }
         }
 
-        return new RepositoryAnalysisResult(classes, parseErrors);
+        return new RepositoryAnalysisResult(classes, parseErrors, analysisLimitations);
     }
 
     private boolean isIgnoredPath(Path relativePath) {
@@ -161,11 +193,15 @@ public class JavaSourceAnalyzer {
             Path javaFile,
             List<JavaClassInfo> classes,
             List<String> classPackages,
+            List<TypeMeta> classMetas,
             List<String> parseErrors,
+            List<String> analysisLimitations,
             Map<String, PackageAnnotations> packageAnnotations,
-            Map<String, TypeMeta> typeMetas
+            Map<String, TypeMeta> typeMetasByKey,
+            Map<String, Set<String>> knownFullNamesByModule
     ) {
         String relativePath = repoRoot.relativize(javaFile).toString().replace('\\', '/');
+        String moduleRoot = JavaClassInfo.deriveModuleRoot(relativePath);
 
         try {
             ParseResult<CompilationUnit> parseResult = javaParser.parse(javaFile);
@@ -183,20 +219,24 @@ public class JavaSourceAnalyzer {
                     .map(pd -> pd.getNameAsString())
                     .orElse("");
 
-            // 1. Collect normal, wildcard, and static imports (preserving nested static type imports)
+            // 1. Collect normal, wildcard, static, and module imports (JEP 511)
             Set<String> imports = new LinkedHashSet<>();
             Set<String> referencedTypes = new LinkedHashSet<>();
+            List<String> moduleImports = new ArrayList<>();
 
             for (ImportDeclaration imp : cu.getImports()) {
                 String importName = imp.getNameAsString();
+                if (imp.isModule()) {
+                    // Track module imports separately; never misinterpret them as class/package imports.
+                    moduleImports.add(importName);
+                    continue;
+                }
                 if (imp.isStatic()) {
                     if (imp.isAsterisk()) {
-                        // Preserve wildcard form so nested static types (import static com.a.Outer.*;) resolve
                         imports.add(importName + ".*");
                         imports.add(importName);
                         referencedTypes.add(importName);
                     } else {
-                        // Preserve full import so nested static types (import static com.a.Outer.Inner;) resolve
                         imports.add(importName);
                         String ownerClass = stripLastSegment(importName);
                         if (!ownerClass.isEmpty()) {
@@ -211,14 +251,17 @@ public class JavaSourceAnalyzer {
                 }
             }
 
-            // Capture package-level annotations from package-info.java
+            boolean hasModuleImports = !moduleImports.isEmpty();
+
+            // Capture package-level annotations from package-info.java scoped to this module
             if (relativePath.equals("package-info.java") || relativePath.endsWith("/package-info.java")) {
                 Set<String> pkgAnnRefs = new LinkedHashSet<>();
                 cu.getPackageDeclaration().ifPresent(pd ->
                         pd.getAnnotations().forEach(ann -> pkgAnnRefs.add(ann.getNameAsString()))
                 );
                 if (!pkgAnnRefs.isEmpty()) {
-                    packageAnnotations.compute(packageName, (k, existing) -> {
+                    String pkgKey = moduleRoot + ":" + packageName;
+                    packageAnnotations.compute(pkgKey, (k, existing) -> {
                         if (existing == null) {
                             return new PackageAnnotations(new LinkedHashSet<>(imports), pkgAnnRefs);
                         }
@@ -230,8 +273,14 @@ public class JavaSourceAnalyzer {
                 return;
             }
 
-            // 2. Collect standard type references (preserving qualified names and stripping type args;
-            //    do NOT emit bare leaf simple names for qualified references to avoid cross-package leaks)
+            if (hasModuleImports) {
+                analysisLimitations.add(
+                        "Module import(s) " + moduleImports + " in " + relativePath
+                                + " cannot be fully resolved without module-path metadata."
+                );
+            }
+
+            // 2. Collect standard type references (preserving qualified names and stripping type args)
             cu.findAll(ClassOrInterfaceType.class).forEach(type -> {
                 if (type.getScope().isPresent()) {
                     referencedTypes.add(qualifiedTypeName(type));
@@ -266,18 +315,23 @@ public class JavaSourceAnalyzer {
                     })
             );
 
-            // 7. Extract top-level and nested types
+            // 7. Extract top-level and nested types (including Java 25 compact source files)
             for (TypeDeclaration<?> topLevelType : cu.getTypes()) {
                 extractTypesRecursively(
                         topLevelType,
+                        moduleRoot,
                         packageName,
                         null,
                         relativePath,
                         imports,
                         referencedTypes,
+                        hasModuleImports,
                         classes,
                         classPackages,
-                        typeMetas
+                        classMetas,
+                        analysisLimitations,
+                        typeMetasByKey,
+                        knownFullNamesByModule
                 );
             }
 
@@ -288,14 +342,19 @@ public class JavaSourceAnalyzer {
 
     private void extractTypesRecursively(
             TypeDeclaration<?> type,
+            String moduleRoot,
             String packageName,
             String enclosingFullName,
             String relativePath,
             Set<String> imports,
             Set<String> fileReferencedTypes,
+            boolean hasModuleImports,
             List<JavaClassInfo> classes,
             List<String> classPackages,
-            Map<String, TypeMeta> typeMetas
+            List<TypeMeta> classMetas,
+            List<String> analysisLimitations,
+            Map<String, TypeMeta> typeMetasByKey,
+            Map<String, Set<String>> knownFullNamesByModule
     ) {
         if (!(type instanceof ClassOrInterfaceDeclaration
                 || type instanceof RecordDeclaration
@@ -304,16 +363,18 @@ public class JavaSourceAnalyzer {
             return;
         }
 
-        String simpleName = type.getNameAsString();
+        boolean isCompact = (type instanceof ClassOrInterfaceDeclaration cid) && cid.isCompact();
+        String simpleName = isCompact
+                ? deriveSimpleNameFromFile(relativePath)
+                : type.getNameAsString();
         String fullName;
         if (enclosingFullName != null) {
             fullName = enclosingFullName + "." + simpleName;
         } else {
             fullName = packageName.isEmpty() ? simpleName : packageName + "." + simpleName;
         }
+        String identityKey = JavaClassInfo.qualifiedIdentity(moduleRoot, fullName);
 
-        // Only top-level, concrete classes are runnable Surefire test classes.
-        // Actual testClass classification is resolved after all files are parsed.
         boolean isTopLevel = (enclosingFullName == null);
         boolean isConcreteClass = (type instanceof ClassOrInterfaceDeclaration cid)
                 && !cid.isInterface()
@@ -325,49 +386,71 @@ public class JavaSourceAnalyzer {
         classRefs.remove(simpleName);
         classRefs.remove(fullName);
 
-        // If this is a nested class, link it to its enclosing class
         if (enclosingFullName != null) {
             classRefs.add(enclosingFullName);
         }
 
-        // Extract direct extends / implements super types for this declaration
         Set<String> superTypes = extractSuperTypes(type);
 
-        // Collect semantic metadata for post-parse JUnit test discovery
         List<String> typeAnnotationNames = type.getAnnotations().stream()
                 .map(AnnotationExpr::getNameAsString)
                 .toList();
         List<MethodMeta> methods = type.getMethods().stream()
                 .map(this::extractMethodMeta)
                 .toList();
-        List<String> nestedMemberFullNames = new ArrayList<>();
+
+        if (isCompact && containsPotentialTestMethod(methods, packageName, imports, hasModuleImports)) {
+            analysisLimitations.add(
+                    "Compact source file containing test method(s) is not fully supported for deterministic impact analysis: "
+                            + relativePath
+            );
+        }
+
+        List<String> nestedMemberKeys = new ArrayList<>();
         for (var member : type.getMembers()) {
             if (member instanceof TypeDeclaration<?> nestedType
                     && (nestedType instanceof ClassOrInterfaceDeclaration
                     || nestedType instanceof RecordDeclaration
                     || nestedType instanceof EnumDeclaration
                     || nestedType instanceof AnnotationDeclaration)) {
-                nestedMemberFullNames.add(fullName + "." + nestedType.getNameAsString());
+                String nestedSimple = (nestedType instanceof ClassOrInterfaceDeclaration ncid && ncid.isCompact())
+                        ? deriveSimpleNameFromFile(relativePath)
+                        : nestedType.getNameAsString();
+                nestedMemberKeys.add(JavaClassInfo.qualifiedIdentity(moduleRoot, fullName + "." + nestedSimple));
             }
         }
         boolean explicitNonRuntimeRetention = isAnnotationDecl
                 && hasExplicitNonRuntimeRetention(type, packageName, imports);
 
         Set<String> importsCopy = new LinkedHashSet<>(imports);
-        typeMetas.put(fullName, new TypeMeta(
+        TypeMeta meta = new TypeMeta(
+                identityKey,
+                moduleRoot,
                 fullName,
                 packageName,
                 isTopLevel,
                 isConcreteClass,
+                isCompact,
                 isStaticMember,
                 isAnnotationDecl,
                 importsCopy,
                 new LinkedHashSet<>(superTypes),
                 typeAnnotationNames,
                 methods,
-                nestedMemberFullNames,
+                nestedMemberKeys,
                 explicitNonRuntimeRetention
-        ));
+        );
+
+        TypeMeta existing = typeMetasByKey.putIfAbsent(identityKey, meta);
+        if (existing != null) {
+            analysisLimitations.add(
+                    "Duplicate class identity '" + identityKey + "' declared in multiple files within the same module ("
+                            + relativePath + ")."
+            );
+        }
+        knownFullNamesByModule
+                .computeIfAbsent(moduleRoot, k -> new HashSet<>())
+                .add(fullName);
 
         classes.add(new JavaClassInfo(
                 fullName,
@@ -379,23 +462,64 @@ public class JavaSourceAnalyzer {
                 superTypes
         ));
         classPackages.add(packageName);
+        classMetas.add(meta);
 
         // Recurse into nested types
         for (var member : type.getMembers()) {
             if (member instanceof TypeDeclaration<?> nestedType) {
                 extractTypesRecursively(
                         nestedType,
+                        moduleRoot,
                         packageName,
                         fullName,
                         relativePath,
                         imports,
                         fileReferencedTypes,
+                        hasModuleImports,
                         classes,
                         classPackages,
-                        typeMetas
+                        classMetas,
+                        analysisLimitations,
+                        typeMetasByKey,
+                        knownFullNamesByModule
                 );
             }
         }
+    }
+
+    private boolean containsPotentialTestMethod(
+            List<MethodMeta> methods,
+            String packageName,
+            Set<String> imports,
+            boolean hasModuleImports
+    ) {
+        Set<String> junitFqns = allKnownJUnitTestFqns();
+        for (MethodMeta method : methods) {
+            if (method.isStatic() || method.isPrivate()) {
+                continue;
+            }
+            for (String annName : method.annotationNames()) {
+                String resolved = resolveTypeForDiscovery(
+                        annName, "", packageName, imports, Set.of(), junitFqns
+                );
+                if (resolved != null && junitFqns.contains(resolved)) {
+                    return true;
+                }
+                if (hasModuleImports && JUNIT_TEST_SIMPLE_NAMES.contains(annName)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String deriveSimpleNameFromFile(String relativePath) {
+        String normalized = relativePath.replace('\\', '/');
+        int slash = normalized.lastIndexOf('/');
+        String fileName = (slash >= 0) ? normalized.substring(slash + 1) : normalized;
+        return fileName.endsWith(".java")
+                ? fileName.substring(0, fileName.length() - 5)
+                : fileName;
     }
 
     private MethodMeta extractMethodMeta(MethodDeclaration method) {
@@ -411,7 +535,9 @@ public class JavaSourceAnalyzer {
             Set<String> imports
     ) {
         for (AnnotationExpr ann : type.getAnnotations()) {
-            String resolved = resolveTypeForDiscovery(ann.getNameAsString(), "", packageName, imports, Set.of(), RETENTION_ANNOTATION_FQNS);
+            String resolved = resolveTypeForDiscovery(
+                    ann.getNameAsString(), "", packageName, imports, Set.of(), RETENTION_ANNOTATION_FQNS
+            );
             if (resolved != null && RETENTION_ANNOTATION_FQNS.contains(resolved)) {
                 Expression value = null;
                 if (ann instanceof SingleMemberAnnotationExpr sm) {
@@ -436,11 +562,11 @@ public class JavaSourceAnalyzer {
 
     private boolean hasOrInheritsJUnitTestMethod(
             TypeMeta meta,
-            Map<String, TypeMeta> typeMetas,
-            Set<String> knownTypeNames,
-            Set<String> visitedTypes
+            Map<String, TypeMeta> typeMetasByKey,
+            Set<String> moduleKnownNames,
+            Set<String> visitedKeys
     ) {
-        if (!visitedTypes.add(meta.fullName())) {
+        if (!visitedKeys.add(meta.identityKey())) {
             return false;
         }
 
@@ -450,31 +576,32 @@ public class JavaSourceAnalyzer {
                 continue;
             }
             for (String annName : method.annotationNames()) {
-                if (isJUnitTestAnnotation(annName, meta, typeMetas, knownTypeNames, method.isPublic(), new HashSet<>())) {
+                if (isJUnitTestAnnotation(annName, meta, typeMetasByKey, moduleKnownNames, method.isPublic(), new HashSet<>())) {
                     return true;
                 }
             }
         }
 
         // 2. JUnit 5 @Nested non-static inner classes
-        for (String nestedFullName : meta.nestedMemberFullNames()) {
-            TypeMeta nestedMeta = typeMetas.get(nestedFullName);
+        for (String nestedKey : meta.nestedMemberKeys()) {
+            TypeMeta nestedMeta = typeMetasByKey.get(nestedKey);
             if (nestedMeta != null && nestedMeta.concreteClass() && !nestedMeta.staticMember()
-                    && isAnnotatedWithJUnit5Nested(nestedMeta, knownTypeNames)
-                    && hasOrInheritsJUnitTestMethod(nestedMeta, typeMetas, knownTypeNames, visitedTypes)) {
+                    && isAnnotatedWithJUnit5Nested(nestedMeta, moduleKnownNames)
+                    && hasOrInheritsJUnitTestMethod(nestedMeta, typeMetasByKey, moduleKnownNames, visitedKeys)) {
                 return true;
             }
         }
 
-        // 3. Inherited test methods from superclasses / superinterfaces
+        // 3. Inherited test methods from superclasses / superinterfaces within the same module
         for (String superRef : meta.superTypes()) {
             String resolvedSuper = resolveTypeForDiscovery(
-                    superRef, meta.fullName(), meta.packageName(), meta.imports(), knownTypeNames, Set.of()
+                    superRef, meta.fullName(), meta.packageName(), meta.imports(), moduleKnownNames, Set.of()
             );
             if (resolvedSuper != null) {
-                TypeMeta superMeta = typeMetas.get(resolvedSuper);
+                String superKey = JavaClassInfo.qualifiedIdentity(meta.moduleRoot(), resolvedSuper);
+                TypeMeta superMeta = typeMetasByKey.get(superKey);
                 if (superMeta != null
-                        && hasOrInheritsJUnitTestMethod(superMeta, typeMetas, knownTypeNames, visitedTypes)) {
+                        && hasOrInheritsJUnitTestMethod(superMeta, typeMetasByKey, moduleKnownNames, visitedKeys)) {
                     return true;
                 }
             }
@@ -483,10 +610,10 @@ public class JavaSourceAnalyzer {
         return false;
     }
 
-    private boolean isAnnotatedWithJUnit5Nested(TypeMeta meta, Set<String> knownTypeNames) {
+    private boolean isAnnotatedWithJUnit5Nested(TypeMeta meta, Set<String> moduleKnownNames) {
         for (String annName : meta.typeAnnotationNames()) {
             String resolved = resolveTypeForDiscovery(
-                    annName, meta.fullName(), meta.packageName(), meta.imports(), knownTypeNames, JUNIT5_NESTED_ANNOTATION_FQNS
+                    annName, meta.fullName(), meta.packageName(), meta.imports(), moduleKnownNames, JUNIT5_NESTED_ANNOTATION_FQNS
             );
             if (resolved != null && JUNIT5_NESTED_ANNOTATION_FQNS.contains(resolved)) {
                 return true;
@@ -498,8 +625,8 @@ public class JavaSourceAnalyzer {
     private boolean isJUnitTestAnnotation(
             String annName,
             TypeMeta context,
-            Map<String, TypeMeta> typeMetas,
-            Set<String> knownTypeNames,
+            Map<String, TypeMeta> typeMetasByKey,
+            Set<String> moduleKnownNames,
             boolean methodIsPublic,
             Set<String> visitedAnnotations
     ) {
@@ -508,7 +635,7 @@ public class JavaSourceAnalyzer {
                 context.fullName(),
                 context.packageName(),
                 context.imports(),
-                knownTypeNames,
+                moduleKnownNames,
                 allKnownJUnitTestFqns()
         );
         if (resolved == null) {
@@ -520,21 +647,21 @@ public class JavaSourceAnalyzer {
         if (JUNIT4_TEST_ANNOTATION_FQNS.contains(resolved)) {
             return methodIsPublic;
         }
-        // Only JUnit 5 supports composed meta-annotations for test discovery.
-        TypeMeta annMeta = typeMetas.get(resolved);
+        String annKey = JavaClassInfo.qualifiedIdentity(context.moduleRoot(), resolved);
+        TypeMeta annMeta = typeMetasByKey.get(annKey);
         if (annMeta != null && annMeta.annotationDeclaration() && !annMeta.explicitNonRuntimeRetention()) {
-            return isMetaAnnotatedWithJUnit5Test(annMeta, typeMetas, knownTypeNames, visitedAnnotations);
+            return isMetaAnnotatedWithJUnit5Test(annMeta, typeMetasByKey, moduleKnownNames, visitedAnnotations);
         }
         return false;
     }
 
     private boolean isMetaAnnotatedWithJUnit5Test(
             TypeMeta annMeta,
-            Map<String, TypeMeta> typeMetas,
-            Set<String> knownTypeNames,
+            Map<String, TypeMeta> typeMetasByKey,
+            Set<String> moduleKnownNames,
             Set<String> visitedAnnotations
     ) {
-        if (!visitedAnnotations.add(annMeta.fullName())) {
+        if (!visitedAnnotations.add(annMeta.identityKey())) {
             return false;
         }
         for (String metaAnnName : annMeta.typeAnnotationNames()) {
@@ -543,7 +670,7 @@ public class JavaSourceAnalyzer {
                     annMeta.fullName(),
                     annMeta.packageName(),
                     annMeta.imports(),
-                    knownTypeNames,
+                    moduleKnownNames,
                     JUNIT5_TEST_ANNOTATION_FQNS
             );
             if (resolved == null) {
@@ -552,9 +679,10 @@ public class JavaSourceAnalyzer {
             if (JUNIT5_TEST_ANNOTATION_FQNS.contains(resolved)) {
                 return true;
             }
-            TypeMeta nextMeta = typeMetas.get(resolved);
+            String nextKey = JavaClassInfo.qualifiedIdentity(annMeta.moduleRoot(), resolved);
+            TypeMeta nextMeta = typeMetasByKey.get(nextKey);
             if (nextMeta != null && nextMeta.annotationDeclaration() && !nextMeta.explicitNonRuntimeRetention()
-                    && isMetaAnnotatedWithJUnit5Test(nextMeta, typeMetas, knownTypeNames, visitedAnnotations)) {
+                    && isMetaAnnotatedWithJUnit5Test(nextMeta, typeMetasByKey, moduleKnownNames, visitedAnnotations)) {
                 return true;
             }
         }
@@ -575,12 +703,10 @@ public class JavaSourceAnalyzer {
             Set<String> knownTypeNames,
             Set<String> externalTargetFqns
     ) {
-        // 1. Exact FQN match (external JUnit/JDK annotation or in-repo type)
         if (externalTargetFqns.contains(ref) || knownTypeNames.contains(ref)) {
             return ref;
         }
 
-        // 2. Own nested type match
         if (!sourceFullName.isEmpty()) {
             String ownNested = sourceFullName + "." + ref;
             if (knownTypeNames.contains(ownNested)) {
@@ -588,13 +714,11 @@ public class JavaSourceAnalyzer {
             }
         }
 
-        // 3. Explicit single-type import (shadows same-package and wildcard imports per JLS)
         String topSegment = ref.contains(".") ? ref.substring(0, ref.indexOf('.')) : ref;
         String suffix = ref.contains(".") ? ref.substring(ref.indexOf('.')) : "";
         for (String imp : imports) {
             if (!imp.endsWith(".*")) {
                 if (imp.endsWith("." + ref)) {
-                    // Return even if external/unknown so e.g. `import com.fake.Test;` shadows wildcard JUnit!
                     return imp;
                 }
                 if (!suffix.isEmpty() && imp.endsWith("." + topSegment)) {
@@ -606,7 +730,6 @@ public class JavaSourceAnalyzer {
             }
         }
 
-        // 4. Enclosing types and true same-package scope (shadows wildcard imports per JLS)
         if (!sourceFullName.isEmpty()) {
             String scope = stripLastSegment(sourceFullName);
             while (true) {
@@ -626,7 +749,6 @@ public class JavaSourceAnalyzer {
             }
         }
 
-        // 5. Wildcard imports (package.* and static Outer.*)
         for (String imp : imports) {
             if (imp.endsWith(".*")) {
                 String wildcardPkg = imp.substring(0, imp.length() - 2);

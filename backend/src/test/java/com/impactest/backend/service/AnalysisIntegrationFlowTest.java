@@ -1,11 +1,14 @@
 package com.impactest.backend.service;
 
+import com.impactest.backend.config.SandboxExecutionProperties;
 import com.impactest.backend.dto.AnalysisRequest;
 import com.impactest.backend.dto.AnalysisResponse;
 import com.impactest.backend.engine.EngineAnalysisRequest;
 import com.impactest.backend.engine.EngineAnalysisResponse;
 import com.impactest.backend.engine.EngineAnalysisResponse.ChangedFile;
 import com.impactest.backend.engine.EngineAnalysisResponse.ChangedFile.ChangeType;
+import com.impactest.backend.engine.EngineAnalysisResponse.DependencyEdge;
+import com.impactest.backend.engine.EngineAnalysisResponse.DependencyEdge.RelationshipType;
 import com.impactest.backend.engine.EngineAnalysisResponse.SelectedTest;
 import com.impactest.backend.engine.EngineAnalysisResponse.SelectedTest.Priority;
 import com.impactest.backend.engine.EngineAnalysisResponse.Summary;
@@ -88,6 +91,9 @@ class AnalysisIntegrationFlowTest {
 
     @MockitoBean
     private EngineExecutionService engineExecutionService;
+
+    @MockitoBean
+    private DockerSandboxExecutor dockerSandboxExecutor;
 
     @TempDir
     Path tempDir;
@@ -261,6 +267,7 @@ class AnalysisIntegrationFlowTest {
         assertEquals(engineResponse.impactedClasses(), detail.getImpactedClasses());
         assertEquals(engineResponse.selectedTests(), detail.getSelectedTests());
         assertEquals(engineResponse.executionResults(), detail.getExecutionResults());
+        assertEquals(engineResponse.dependencyEdges(), detail.getDependencyEdges());
 
         List<AnalysisResponse> list = analysisService.getAllAnalyses(ownerAuth);
         assertEquals(1, list.size());
@@ -272,6 +279,7 @@ class AnalysisIntegrationFlowTest {
         assertNull(listItem.getImpactedClasses());
         assertNull(listItem.getSelectedTests());
         assertNull(listItem.getExecutionResults());
+        assertNull(listItem.getDependencyEdges());
 
         AnalysisResult storedResult = analysisResultRepository.findById(created.getId()).orElseThrow();
         EngineAnalysisResponse roundTripped = objectMapper.readValue(
@@ -340,6 +348,8 @@ class AnalysisIntegrationFlowTest {
                 analysisStateService,
                 repositoryWorkspaceService,
                 engineExecutionService,
+                dockerSandboxExecutor,
+                new SandboxExecutionProperties(),
                 false,
                 300);
 
@@ -416,6 +426,47 @@ class AnalysisIntegrationFlowTest {
         assertFalse(Files.exists(workspaceDir), "Workspace directory should be deleted.");
     }
 
+    @Test
+    void shouldDeserializeLegacyStoredResultWithoutDependencyEdges() {
+        Analysis analysis = analysisRepository.save(Analysis.builder()
+                .repository(ownerRepo)
+                .baseBranch("main")
+                .targetBranch("release")
+                .status(AnalysisStatus.COMPLETED)
+                .totalTestClasses(1)
+                .selectedTestCount(1)
+                .skippedTestCount(0)
+                .passedTests(1)
+                .failedTests(0)
+                .executionTimeMs(25L)
+                .startedAt(LocalDateTime.now())
+                .completedAt(LocalDateTime.now())
+                .build());
+
+        String legacyJson = """
+                {
+                  "status": "SUCCESS",
+                  "errorMessage": null,
+                  "warnings": [],
+                  "changedFiles": [{"filePath": "src/main/java/App.java", "changeType": "MODIFIED", "oldFilePath": null}],
+                  "impactedClasses": {"com.example.App": 0, "com.example.AppTest": 1},
+                  "selectedTests": [{"testClass": "com.example.AppTest", "priority": "HIGH", "dependencyDistance": 1, "reason": "direct"}],
+                  "executionResults": [{"testClass": "com.example.AppTest", "status": "PASSED", "testsRun": 1, "failures": 0, "errors": 0, "skipped": 0, "executionTimeMs": 25, "errorMessage": null}],
+                  "summary": {"totalTestClassesInRepo": 1, "selectedTestCount": 1, "skippedTestCount": 0, "passedTests": 1, "failedTests": 0, "totalExecutionTimeMs": 25}
+                }
+                """;
+        analysisResultRepository.save(AnalysisResult.builder()
+                .analysis(analysis)
+                .resultJson(legacyJson)
+                .build());
+
+        AnalysisResponse detail = analysisService.getAnalysisById(analysis.getId(), ownerAuth);
+        assertEquals(AnalysisStatus.COMPLETED, detail.getStatus());
+        assertNull(detail.getDependencyEdges());
+        assertEquals(1, detail.getSelectedTests().size());
+        assertEquals(1, detail.getImpactedClasses().get("com.example.AppTest"));
+    }
+
     private AnalysisResponse waitForTerminalStatus(Long analysisId, Authentication auth) {
         long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
         while (System.nanoTime() < deadline) {
@@ -449,11 +500,15 @@ class AnalysisIntegrationFlowTest {
                 null,
                 List.of("sample-warning"),
                 List.of(new ChangedFile("src/main/java/Demo.java", ChangeType.MODIFIED, null)),
-                Map.of("com.example.Demo", 0),
-                List.of(new SelectedTest("com.example.DemoTest", Priority.HIGH, 0, "direct")),
+                Map.of("com.example.Demo", 0, "com.example.DemoTest", 1),
+                List.of(new SelectedTest("com.example.DemoTest", Priority.HIGH, 1, "direct")),
                 List.of(new TestExecutionResult(
                         "com.example.DemoTest", Status.SKIPPED, 0, 0, 0, 1, 0L, null)),
-                new Summary(4, 1, 3, 0, 0, 15L)
+                new Summary(4, 1, 3, 0, 0, 15L),
+                List.of(
+                        new DependencyEdge("com.example.DemoTest", "com.example.Demo", RelationshipType.REFERENCE),
+                        new DependencyEdge("com.example.Demo", "com.example.DemoSub", RelationshipType.SUBTYPE_PROPAGATION)
+                )
         );
     }
 }

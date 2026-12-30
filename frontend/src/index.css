@@ -23,6 +23,10 @@ th { text-align:left; font-weight:500; color:var(--color-mute); font-size:12px; 
 td { padding:12px 12px; border-bottom:1px solid var(--color-line); font-size:13px; white-space:nowrap; }
 tr:last-child td { border-bottom:0; }
 .react-flow__attribution { background: transparent !important; }
+.react-flow__controls { border: 1px solid var(--color-line) !important; border-radius: 8px !important; overflow: hidden; box-shadow: 0 6px 20px rgba(0,0,0,.45) !important; }
+.react-flow__controls-button { background: var(--color-panel) !important; border-bottom: 1px solid var(--color-line) !important; color: var(--color-mute) !important; fill: var(--color-mute) !important; }
+.react-flow__controls-button:hover { background: #18181b !important; color: #f4f4f5 !important; fill: #f4f4f5 !important; }
+.react-flow__controls-button:last-child { border-bottom: 0 !important; }
 /* login and signup transitions */
 .auth-logo { animation: auth-drop .5s cubic-bezier(.2,.8,.2,1) backwards; }
 .auth-card { animation: auth-in .6s cubic-bezier(.2,.8,.2,1) backwards; transition: opacity .35s, transform .35s; }

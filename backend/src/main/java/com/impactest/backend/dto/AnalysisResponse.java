@@ -44,4 +44,6 @@ public class AnalysisResponse {
     private List<EngineAnalysisResponse.SelectedTest> selectedTests;
 
     private List<EngineAnalysisResponse.TestExecutionResult> executionResults;
+
+    private List<EngineAnalysisResponse.DependencyEdge> dependencyEdges;
 }

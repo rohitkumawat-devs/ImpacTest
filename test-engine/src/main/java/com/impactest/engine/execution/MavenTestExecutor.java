@@ -1,6 +1,7 @@
 package com.impactest.engine.execution;
 
 import com.impactest.engine.model.AnalysisRequest;
+import com.impactest.engine.model.JavaClassInfo;
 import com.impactest.engine.model.SelectedTest;
 import com.impactest.engine.model.TestExecutionResult;
 import com.impactest.engine.model.TestExecutionResult.Status;
@@ -51,9 +52,10 @@ public class MavenTestExecutor {
         // 1. Delete all stale Surefire reports across single- and multi-module projects
         deleteAllSurefireReportDirs(repoRoot);
 
-        // 2. Build Maven command with sanitized environment
+        // 2. Build Maven command with sanitized environment (strip module prefix for -Dtest)
         String testFilter = selectedTests.stream()
-                .map(SelectedTest::testClass)
+                .map(t -> JavaClassInfo.stripModulePrefix(t.testClass()))
+                .distinct()
                 .collect(Collectors.joining(","));
 
         ProcessBuilder pb = new ProcessBuilder(buildMavenCommand(testFilter));
@@ -134,11 +136,18 @@ public class MavenTestExecutor {
 
             List<TestExecutionResult> results = new ArrayList<>();
             for (SelectedTest test : selectedTests) {
-                String exactName = "TEST-" + test.testClass() + ".xml";
-                String nestedPrefix = "TEST-" + test.testClass() + "$";
+                String moduleRoot = JavaClassInfo.extractModuleRoot(test.testClass());
+                String className = JavaClassInfo.stripModulePrefix(test.testClass());
+                String exactName = "TEST-" + className + ".xml";
+                String nestedPrefix = "TEST-" + className + "$";
 
                 List<Path> matchingXmls = allReportXmls.stream()
                         .filter(p -> {
+                            String normalized = p.toString().replace('\\', '/');
+                            if (!moduleRoot.isEmpty()
+                                    && !normalized.contains("/" + moduleRoot + "/target/surefire-reports/")) {
+                                return false;
+                            }
                             String fileName = p.getFileName().toString();
                             return fileName.equals(exactName)
                                     || (fileName.startsWith(nestedPrefix) && fileName.endsWith(".xml"));

@@ -123,6 +123,115 @@ public class RepositoryWorkspaceService {
     }
 
     /**
+     * Exports the exact commit identified by {@code targetRef} into a clean isolated
+     * workspace directory with {@code .git/} removed so container execution runs the
+     * exact target source tree without Git history or hooks.
+     *
+     * @param clonedRepoPath path returned by {@link #cloneRepository(String, String)}
+     * @param targetRef Git branch, tag, or commit SHA to materialize
+     * @param exportWorkspaceKey unique safe workspace identifier for the exported tree
+     * @return absolute path of the clean exported workspace directory
+     */
+    public Path exportCommitWorkspace(
+            Path clonedRepoPath,
+            String targetRef,
+            String exportWorkspaceKey) {
+
+        if (clonedRepoPath == null || !Files.isDirectory(clonedRepoPath)) {
+            throw new IllegalArgumentException("Cloned repository directory does not exist.");
+        }
+        if (targetRef == null || targetRef.isBlank() || targetRef.startsWith("-")
+                || targetRef.contains("\n") || targetRef.contains("\r")) {
+            throw new IllegalArgumentException("Invalid target Git reference.");
+        }
+
+        Path destination = resolveWorkspacePath(exportWorkspaceKey);
+        if (Files.exists(destination)) {
+            throw new IllegalStateException("Workspace already exists: " + exportWorkspaceKey);
+        }
+
+        long deadlineNanos = System.nanoTime() + CLONE_TIMEOUT.toNanos();
+
+        try {
+            Files.createDirectories(workspaceRoot);
+
+            String resolvedSha = runGitCommandForOutput(
+                    List.of(
+                            "git",
+                            "-C",
+                            clonedRepoPath.toString(),
+                            "rev-parse",
+                            "--verify",
+                            "--end-of-options",
+                            targetRef + "^{commit}"
+                    ),
+                    deadlineNanos,
+                    "Git resolve targetRef"
+            ).trim();
+
+            if (!resolvedSha.matches("^[0-9a-f]{40}$")) {
+                throw new IllegalStateException("Resolved targetRef is not a valid commit SHA.");
+            }
+
+            runGitCommand(
+                    List.of(
+                            "git",
+                            "clone",
+                            "--no-hardlinks",
+                            "--",
+                            clonedRepoPath.toString(),
+                            destination.toString()
+                    ),
+                    deadlineNanos,
+                    "Git local export clone"
+            );
+
+            runGitCommand(
+                    List.of(
+                            "git",
+                            "-C",
+                            destination.toString(),
+                            "checkout",
+                            "--detach",
+                            resolvedSha
+                    ),
+                    deadlineNanos,
+                    "Git checkout targetRef"
+            );
+
+            String actualHead = runGitCommandForOutput(
+                    List.of(
+                            "git",
+                            "-C",
+                            destination.toString(),
+                            "rev-parse",
+                            "HEAD"
+                    ),
+                    deadlineNanos,
+                    "Git verify exported HEAD"
+            ).trim();
+
+            if (!resolvedSha.equals(actualHead)) {
+                throw new IllegalStateException(
+                        "Exported workspace HEAD does not match resolved targetRef commit.");
+            }
+
+            // Strip .git so hooks/history/config are never mounted into the sandbox container.
+            deleteDirectory(destination.resolve(".git"));
+
+            return destination.toRealPath();
+
+        } catch (IOException exception) {
+            deleteDirectory(destination);
+            throw new IllegalStateException("Unable to export target commit workspace.", exception);
+
+        } catch (RuntimeException exception) {
+            deleteDirectory(destination);
+            throw exception;
+        }
+    }
+
+    /**
      * Deletes a workspace directory created for the given key (best-effort, including
      * read-only {@code .git} files on Windows).
      *
@@ -149,6 +258,13 @@ public class RepositoryWorkspaceService {
     }
 
     private void runGitCommand(
+            List<String> command,
+            long deadlineNanos,
+            String stepName) {
+        runGitCommandForOutput(command, deadlineNanos, stepName);
+    }
+
+    private String runGitCommandForOutput(
             List<String> command,
             long deadlineNanos,
             String stepName) {
@@ -188,6 +304,7 @@ public class RepositoryWorkspaceService {
             if (process.exitValue() != 0) {
                 throw new IllegalStateException(stepName + " failed: " + output);
             }
+            return output;
 
         } catch (InterruptedException exception) {
             if (process != null) {
